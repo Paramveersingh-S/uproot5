@@ -710,14 +710,51 @@ class HasFields(Mapping):
         the array in contiguous ranges of entries.
         """
 
-        # This temporarily provides basic functionality while expressions are properly implemented
+        try:
+            import formulate
+        except ImportError:
+            formulate = None
+
+        parsed_expressions = None
+        parsed_cut = None
+        parsed_aliases = {}
+        required_vars = set()
+
         if expressions is not None:
+            if formulate is None:
+                raise ImportError("Expression support requires the 'formulate' package.")
+            if isinstance(expressions, str):
+                expressions = [expressions]
+            parsed_expressions = []
+            for expr in expressions:
+                parsed = formulate.from_root(expr)
+                parsed_expressions.append((expr, parsed))
+                required_vars.update(parsed.variables)
+
+        if cut is not None:
+            if formulate is None:
+                raise ImportError("Cut support requires the 'formulate' package.")
+            parsed_cut = formulate.from_root(cut)
+            required_vars.update(parsed_cut.variables)
+
+        if aliases is not None:
+            if formulate is None:
+                raise ImportError("Aliases support requires the 'formulate' package.")
+            for alias_name, alias_expr in aliases.items():
+                parsed = formulate.from_root(alias_expr)
+                parsed_aliases[alias_name] = parsed
+                required_vars.update(parsed.variables)
+
+        if expressions is not None or cut is not None:
+            real_vars = required_vars - set(aliases.keys() if aliases else [])
             if filter_name == no_filter:
-                filter_name = expressions
+                filter_name = list(real_vars)
+            elif callable(filter_name):
+                # if filter_name is provided, we can either combine them or let the user fetch only their requested fields.
+                # using list(real_vars) ensures we fetch what the expression actually requires.
+                filter_name = list(real_vars)
             else:
-                raise ValueError(
-                    "Expressions are not supported yet. They are currently equivalent to filter_name."
-                )
+                filter_name = list(real_vars)
 
         if virtual:
             # some kwargs can't be used with virtual arrays
@@ -858,6 +895,29 @@ class HasFields(Mapping):
                         raise AssertionError(
                             "The array was not constructed correctly. Please report this issue."
                         )
+
+        if parsed_expressions is not None or parsed_cut is not None:
+            context = {"np": numpy, "numpy": numpy, "ak": ak, "awkward": ak}
+            if hasattr(arrays, "fields"):
+                for field in arrays.fields:
+                    context[field] = arrays[field]
+            
+            if aliases is not None:
+                for alias_name, parsed_alias in parsed_aliases.items():
+                    context[alias_name] = eval(parsed_alias.to_python(), context)
+
+            if parsed_expressions is not None:
+                out_dict = {}
+                for expr, parsed in parsed_expressions:
+                    res = eval(parsed.to_python(), context)
+                    if not isinstance(res, (ak.Array, numpy.ndarray)):
+                        res = numpy.full(len(arrays), res)
+                    out_dict[expr] = res
+                arrays = ak.zip(out_dict, depth_limit=1)
+                
+            if parsed_cut is not None:
+                cut_array = eval(parsed_cut.to_python(), context)
+                arrays = arrays[cut_array]
 
         # TODO: The conversion would be ideally be fully handled by Awkward.
         # However, jagged arrays fail to be converted.
